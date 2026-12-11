@@ -5,6 +5,7 @@ import {
   DragOverlay,
   PointerSensor,
   closestCenter,
+  pointerWithin,
   useDroppable,
   useSensor,
   useSensors,
@@ -23,11 +24,30 @@ import type { Board, Game, LevelState } from './data';
 
 const KEY = 'tierlist.v1';
 
-const collisionDetection: CollisionDetection = (args) =>
-  closestCenter({
-    ...args,
-    droppableContainers: args.droppableContainers.filter((c) => String(c.id) !== String(args.active.id)),
-  });
+const ZONES = new Set<string>(['pool', ...DEFAULT_LEVELS.map((l) => l.id)]);
+
+const collisionDetection: CollisionDetection = (args) => {
+  const containers = args.droppableContainers.filter(
+    (c) => String(c.id) !== String(args.active.id),
+  );
+  const cards = containers.filter((c) => !ZONES.has(String(c.id)));
+  const zones = containers.filter((c) => ZONES.has(String(c.id)));
+
+  // живые прямоугольники: dnd-kit кэширует их на старте, а автоскролл и переносы их двигают
+  const rects = new Map(args.droppableRects);
+  for (const c of containers) {
+    const el = c.node.current;
+    if (el) rects.set(c.id, el.getBoundingClientRect());
+  }
+
+  const cardHits = pointerWithin({ ...args, droppableContainers: cards, droppableRects: rects });
+  if (cardHits.length) return cardHits;
+
+  const zoneHits = pointerWithin({ ...args, droppableContainers: zones, droppableRects: rects });
+  if (zoneHits.length) return zoneHits;
+
+  return closestCenter({ ...args, droppableContainers: zones, droppableRects: rects });
+};
 
 const isBoard = (v: unknown): v is Board => {
   const b = v as Board;
@@ -140,6 +160,7 @@ function Tier({
   level,
   color,
   games,
+  over,
   onRename,
   onInfo,
   onResetName,
@@ -147,13 +168,14 @@ function Tier({
   level: LevelState;
   color: string;
   games: Map<string, Game>;
+  over: boolean;
   onRename: (id: string, name: string) => void;
   onInfo: (id: string) => void;
   onResetName: (id: string) => void;
 }) {
-  const { setNodeRef, isOver } = useDroppable({ id: level.id });
+  const { setNodeRef } = useDroppable({ id: level.id });
   return (
-    <section className={'tier' + (isOver ? ' over' : '')} style={{ '--c': color } as CSSProperties}>
+    <section className={'tier' + (over ? ' over' : '')} style={{ '--c': color } as CSSProperties}>
       <div className="tier-head">
         <span className="tier-bar" />
         <input
@@ -183,15 +205,17 @@ function Tier({
 function Pool({
   ids,
   games,
+  over,
   onInfo,
 }: {
   ids: string[];
   games: Map<string, Game>;
+  over: boolean;
   onInfo: (id: string) => void;
 }) {
-  const { setNodeRef, isOver } = useDroppable({ id: 'pool' });
+  const { setNodeRef } = useDroppable({ id: 'pool' });
   return (
-    <section className={'pool' + (isOver ? ' over' : '')}>
+    <section className={'pool' + (over ? ' over' : '')}>
       <div className="pool-head">
         <span>Пул</span>
         <span className="count">{ids.length}</span>
@@ -262,6 +286,7 @@ export default function App() {
   const [board, setBoard] = useState<Board | null>(null);
   const [error, setError] = useState('');
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [hover, setHover] = useState<string | null>(null);
   const [modalId, setModalId] = useState<string | null>(null);
   const [finale, setFinale] = useState(false);
 
@@ -289,24 +314,19 @@ export default function App() {
     if (def) rename(id, def.name);
   };
 
-  const onDragStart = ({ active }: DragStartEvent) => setActiveId(String(active.id));
+  const onDragStart = ({ active }: DragStartEvent) => {
+    setActiveId(String(active.id));
+    setHover(null);
+  };
 
-  const onDragOver = ({ active, over }: DragOverEvent) => {
-    if (!over) return;
-    setBoard((b) => {
-      if (!b) return b;
-      const id = String(active.id);
-      const from = containerOf(b, id);
-      const to = containerOf(b, String(over.id));
-      if (!from || !to || from === to) return b;
-      const ids = idsIn(b, to);
-      const at = ids.indexOf(String(over.id));
-      return moveCard(b, id, to, at === -1 ? ids.length : at);
-    });
+  const onDragOver = ({ over }: DragOverEvent) => {
+    if (!board) return;
+    setHover(over ? containerOf(board, String(over.id)) : null);
   };
 
   const onDragEnd = ({ active, over }: DragEndEvent) => {
     setActiveId(null);
+    setHover(null);
     if (!over) return;
     setBoard((b) => {
       if (!b) return b;
@@ -315,14 +335,12 @@ export default function App() {
       const to = containerOf(b, String(over.id));
       if (!from || !to) return b;
       const ids = idsIn(b, to);
-      if (from !== to) {
-        const at = ids.indexOf(String(over.id));
-        return moveCard(b, id, to, at === -1 ? ids.length : at);
-      }
       const at = ids.indexOf(id);
-      const toIdx = ids.indexOf(String(over.id));
-      if (at < 0 || toIdx < 0 || at === toIdx) return b;
-      return withIds(b, from, arrayMove(ids, at, toIdx));
+      const overIdx = ids.indexOf(String(over.id));
+      if (from !== to) return moveCard(b, id, to, overIdx === -1 ? ids.length : overIdx);
+      if (overIdx === -1) return moveCard(b, id, to, ids.length - 1);
+      if (at < 0 || overIdx < 0 || at === overIdx) return b;
+      return withIds(b, from, arrayMove(ids, at, overIdx));
     });
   };
 
@@ -353,7 +371,10 @@ export default function App() {
       onDragStart={onDragStart}
       onDragOver={onDragOver}
       onDragEnd={onDragEnd}
-      onDragCancel={() => setActiveId(null)}
+      onDragCancel={() => {
+        setActiveId(null);
+        setHover(null);
+      }}
     >
       <main className="app">
         <header className="top">
@@ -374,6 +395,7 @@ export default function App() {
               level={level}
               color={colorOf(level.id)}
               games={byId}
+              over={hover === level.id}
               onRename={rename}
               onInfo={setModalId}
               onResetName={resetName}
@@ -387,7 +409,7 @@ export default function App() {
           </button>
         )}
 
-        <Pool ids={board.pool} games={byId} onInfo={setModalId} />
+        <Pool ids={board.pool} games={byId} over={hover === 'pool'} onInfo={setModalId} />
       </main>
 
       <DragOverlay dropAnimation={null}>
